@@ -1,0 +1,6 @@
+{
+  "rules": {
+    ".read": "auth != null && auth.uid === 'NBM9NmOqorTzfwREMuAvtUIOjk22'",
+    ".write": "auth != null && auth.uid === 'NBM9NmOqorTzfwREMuAvtUIOjk22'"
+  }
+}

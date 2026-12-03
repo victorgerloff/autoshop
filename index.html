@@ -85,6 +85,13 @@ body > *{position:relative;z-index:1;}
 .setup-card a{color:var(--blue);text-decoration:underline;}
 .setup-card input{margin:10px 0;font-family:'IBM Plex Mono',monospace;font-size:12px;}
 .setup-btns{display:flex;gap:8px;margin-top:16px;}
+.login-card{max-width:380px;}
+.login-card label{display:block;font-size:12px;font-weight:600;color:var(--text2);margin:12px 0 4px;}
+.login-card input{margin:0;font-family:'IBM Plex Sans',sans-serif;font-size:16px;width:100%;}
+.pw-wrap{position:relative;}
+.pw-wrap input{padding-right:64px;}
+.pw-toggle{position:absolute;right:6px;top:50%;transform:translateY(-50%);background:none;border:none;color:var(--text2);font-size:12px;font-weight:600;cursor:pointer;padding:6px 8px;font-family:'IBM Plex Sans',sans-serif;}
+.login-err{color:var(--red);font-size:13px;min-height:18px;margin-top:10px;}
 
 /* TOPBAR */
 .topbar{background:var(--accent);color:var(--accent-fg);min-height:54px;padding:env(safe-area-inset-top,0) max(20px,env(safe-area-inset-right,20px)) 0 max(20px,env(safe-area-inset-left,20px));display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:100;border-bottom:2px solid var(--planet-red);}
@@ -410,6 +417,24 @@ select{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='ht
   </div>
 </div>
 
+<div id="login-modal" class="setup-overlay" style="display:none;">
+  <div class="setup-card login-card">
+    <h2>Sign in</h2>
+    <p style="margin-bottom:4px;">Planet Automotive — Service Orders</p>
+    <label for="login-email">Email</label>
+    <input id="login-email" type="email" autocomplete="username" autocapitalize="none" spellcheck="false" onkeydown="if(event.key==='Enter')doLogin()" />
+    <label for="login-pw">Password</label>
+    <div class="pw-wrap">
+      <input id="login-pw" type="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')doLogin()" />
+      <button type="button" class="pw-toggle" onclick="togglePw()">Show</button>
+    </div>
+    <div class="login-err" id="login-err"></div>
+    <div class="setup-btns">
+      <button class="btn-primary" id="login-btn" style="margin:0;flex:1;" onclick="doLogin()">Sign in</button>
+    </div>
+  </div>
+</div>
+
 <div class="topbar">
   <div class="topbar-inner">
   <div class="brand">
@@ -427,6 +452,10 @@ select{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='ht
     <button class="share-btn" onclick="openShare()">
       <svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
       <span>Share</span>
+    </button>
+    <button class="share-btn" id="logout-btn" onclick="signOutUser()" title="Sign out" style="display:none;">
+      <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+      <span>Sign out</span>
     </button>
     <div class="live-pill">
       <div class="live-dot" id="live-dot"></div>
@@ -670,15 +699,124 @@ function saveSetup() {
   FIREBASE_URL = url;
   localStorage.setItem('autoshop_fb_url', url);
   document.getElementById('setup-modal').style.display = 'none';
-  loadData();
-  pollT = setInterval(loadData, 6000);
+  boot();
 }
 
-const fbUrl = p => `${FIREBASE_URL}/${p}.json`;
-const fbGet = async p => { try { const r = await fetch(fbUrl(p)); return r.ok ? r.json() : null; } catch { return null; } };
-const fbPush = async (p, d) => { try { const r = await fetch(fbUrl(p), { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(d) }); if(r.ok){const j=await r.json();return j.name;} } catch{} return null; };
-const fbPatch = async (p, d) => { try { await fetch(fbUrl(p), { method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(d) }); } catch{} };
-const fbDel = async p => { try { await fetch(fbUrl(p), { method:'DELETE' }); } catch{} };
+// ── Sign-in (Firebase Authentication REST API) ──
+// Web API key of the Firebase project that owns the Realtime Database. Not a secret:
+// it only identifies the project; the database rules decide who can read and write.
+const FIREBASE_API_KEY = 'AIzaSyA_7pij7YJiA9bmRqvW8REo9ppdZg0i1ZU';
+const AUTH_STORE = 'autoshop_auth';
+let authSession = null;
+try { authSession = JSON.parse(localStorage.getItem(AUTH_STORE) || 'null'); } catch { authSession = null; }
+let refreshing = null;
+
+function saveSession(s) {
+  authSession = s;
+  if (s) localStorage.setItem(AUTH_STORE, JSON.stringify(s)); else localStorage.removeItem(AUTH_STORE);
+}
+async function authPost(url, body, form) {
+  const r = await fetch(url, form
+    ? { method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:new URLSearchParams(body) }
+    : { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error((j.error && j.error.message) || ('HTTP ' + r.status)); e.code = e.message; throw e; }
+  return j;
+}
+async function signIn(email, password) {
+  const j = await authPost(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${FIREBASE_API_KEY}`,
+    { email, password, returnSecureToken: true });
+  saveSession({ email: j.email, uid: j.localId, idToken: j.idToken, refreshToken: j.refreshToken, expiresAt: Date.now() + Number(j.expiresIn) * 1000 });
+}
+// Sign-in tokens last one hour; the refresh token keeps the device signed in.
+async function getIdToken(force) {
+  if (!authSession) return null;
+  if (!force && authSession.idToken && Date.now() < authSession.expiresAt - 60000) return authSession.idToken;
+  if (!refreshing) {
+    refreshing = authPost(`https://securetoken.googleapis.com/v1/token?key=${FIREBASE_API_KEY}`,
+      { grant_type: 'refresh_token', refresh_token: authSession.refreshToken }, true)
+      .then(j => { saveSession({ ...authSession, idToken: j.id_token, refreshToken: j.refresh_token, expiresAt: Date.now() + Number(j.expires_in) * 1000 }); return j.id_token; })
+      .catch(e => {
+        // A rejected refresh token (password changed, account disabled or removed) means signing in again.
+        // Network errors keep the session so the app recovers when the signal comes back.
+        if (e.code && !/^HTTP 5|^Failed|NetworkError|Load failed/.test(e.code)) sessionEnded('Your session ended. Please sign in again.');
+        return null;
+      })
+      .finally(() => { refreshing = null; });
+  }
+  return refreshing;
+}
+function sessionEnded(msg) {
+  saveSession(null);
+  clearInterval(pollT);
+  appStarted = false;
+  showLogin(msg);
+}
+
+const fbUrl = (p, token) => `${FIREBASE_URL}/${p}.json${token ? '?auth=' + encodeURIComponent(token) : ''}`;
+async function fbFetch(p, opts) {
+  let r = await fetch(fbUrl(p, await getIdToken()), opts);
+  if ((r.status === 401 || r.status === 403) && authSession) {
+    const fresh = await getIdToken(true);
+    if (!fresh) return r;
+    r = await fetch(fbUrl(p, fresh), opts);
+    if (r.status === 401 || r.status === 403) sessionEnded(`${authSession ? authSession.email : 'This account'} is not allowed to use Service Orders.`);
+  }
+  return r;
+}
+const fbGet = async p => { try { const r = await fbFetch(p); return r.ok ? r.json() : null; } catch { return null; } };
+const fbPush = async (p, d) => { try { const r = await fbFetch(p, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(d) }); if(r.ok){const j=await r.json();return j.name;} } catch{} return null; };
+const fbPatch = async (p, d) => { try { await fbFetch(p, { method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(d) }); } catch{} };
+const fbDel = async p => { try { await fbFetch(p, { method:'DELETE' }); } catch{} };
+
+function showLogin(msg) {
+  document.getElementById('logout-btn').style.display = 'none';
+  document.getElementById('login-err').textContent = msg || '';
+  document.getElementById('login-pw').value = '';
+  document.getElementById('login-modal').style.display = 'flex';
+  setTimeout(() => document.getElementById('login-email').focus(), 50);
+}
+function togglePw() {
+  const el = document.getElementById('login-pw');
+  const show = el.type === 'password';
+  el.type = show ? 'text' : 'password';
+  document.querySelector('.pw-toggle').textContent = show ? 'Hide' : 'Show';
+}
+async function doLogin() {
+  const email = document.getElementById('login-email').value.trim();
+  const pw = document.getElementById('login-pw').value;
+  const err = document.getElementById('login-err');
+  const btn = document.getElementById('login-btn');
+  if (!email || !pw) { err.textContent = 'Enter your email and password.'; return; }
+  err.textContent = ''; btn.disabled = true; btn.textContent = 'Signing in…';
+  try {
+    await signIn(email, pw);
+    // Confirm the account may read the database before opening the app.
+    const r = await fbFetch('counters');
+    if (!r.ok) {
+      if (authSession) { saveSession(null); err.textContent = `${email} is not allowed to use Service Orders.`; }
+      return;
+    }
+    document.getElementById('login-modal').style.display = 'none';
+    document.getElementById('login-pw').value = '';
+    boot();
+  } catch (e) {
+    const map = {
+      EMAIL_NOT_FOUND: 'Wrong email or password.', INVALID_PASSWORD: 'Wrong email or password.',
+      INVALID_LOGIN_CREDENTIALS: 'Wrong email or password.', INVALID_EMAIL: 'That email is not valid.',
+      USER_DISABLED: 'This account is disabled.', MISSING_PASSWORD: 'Enter your password.'
+    };
+    const code = String(e.code || e.message || '');
+    err.textContent = map[code.split(' ')[0]]
+      || (code.startsWith('TOO_MANY_ATTEMPTS') ? 'Too many attempts. Wait a few minutes and try again.'
+      : (/Failed|NetworkError|Load failed/.test(code) ? 'No connection. Check the internet and try again.' : 'Could not sign in: ' + code));
+  } finally { btn.disabled = false; btn.textContent = 'Sign in'; }
+}
+function signOutUser() {
+  if (!confirm('Sign out of Service Orders on this device?')) return;
+  saveSession(null);
+  location.reload();
+}
 
 async function loadData() {
   if (!FIREBASE_URL) return;
@@ -3022,9 +3160,16 @@ function updateDeviceDisplay() {
   if (display) display.textContent = name || 'Set device name';
 }
 
-if (checkSetup()) {
+let appStarted = false;
+function boot() {
+  if (!checkSetup()) return;
+  if (!authSession) { showLogin(); return; }
+  document.getElementById('logout-btn').style.display = '';
+  if (appStarted) return;
+  appStarted = true;
   gv('all');
   loadData();
+  clearInterval(pollT);
   pollT = setInterval(loadData, 6000);
   // Prompt for device name on first use
   if (!localStorage.getItem('autoshop_device_name')) {
@@ -3067,6 +3212,7 @@ if (checkSetup()) {
     }
   }, 2000);
 }
+boot();
 
 let deferredPrompt;
 window.addEventListener('beforeinstallprompt', (e) => {
